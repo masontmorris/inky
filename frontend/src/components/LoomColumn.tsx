@@ -485,7 +485,7 @@ export const LoomColumn: React.FC<LoomColumnProps> = ({
                     />
                     <div className="inline-editor-actions">
                       <span className="editor-hint">
-                        ⌘↵ save &amp; branch · Esc cancel
+                        Ctrl+Enter save &amp; branch · Esc cancel
                       </span>
                       <div className="editor-btn-group">
                         <button
@@ -558,17 +558,19 @@ export const LoomColumn: React.FC<LoomColumnProps> = ({
             <div className="spine-tail">
               {showAppend ? (
                 <div className="inline-append-row">
-                  <input
+                  <textarea
+                    rows={2}
+                    aria-label="Add text"
                     className={`inline-append-input ${serifFont ? "font-serif" : "font-mono"}`}
                     value={appendDraft}
                     onChange={(e) => setAppendDraft(e.target.value)}
-                    placeholder="Add your own text and press Enter…"
+                    placeholder="Enter to add · Shift+Enter for a new line"
                     autoFocus
                     onKeyDown={(e) => {
                       if (e.key === "Escape") {
                         setShowAppend(false);
                         setAppendDraft("");
-                      } else if (e.key === "Enter") {
+                      } else if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                         e.preventDefault();
                         if (appendDraft) {
                           onAppendHumanText(activeNode.id, appendDraft);
@@ -596,9 +598,9 @@ export const LoomColumn: React.FC<LoomColumnProps> = ({
                   <span className="seam-hint">
                     {activeTokens.length > 0
                       ? childrenNodes.length === 0
-                        ? "Press ⌘↵ to branch · click any word for alternatives"
+                        ? "Press Ctrl+Enter to branch · click any word for alternatives"
                         : "Click any word for alternatives · double-click to edit"
-                      : "Double-click to edit · press ⌘↵ to branch"}
+                      : "Double-click to edit · press Ctrl+Enter to branch"}
                   </span>
 
                   <div className="seam-quick-btns">

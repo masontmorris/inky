@@ -206,7 +206,7 @@ export interface ThemeMeta {
 export const THEMES: ThemeMeta[] = [
   { id: "braun", name: "Braun", subtitle: "Hardware", kind: "light", swatchBg: "#d9d8d2", swatchAccent: "#e84a0c" },
   { id: "paper", name: "Paper", subtitle: "Letterpress", kind: "light", swatchBg: "#f8f4ec", swatchAccent: "#a8281c" },
-  { id: "hypercard", name: "HyperCard", subtitle: "1-Bit Mac", kind: "light", swatchBg: "#ffffff", swatchAccent: "#000000" },
+  { id: "hypercard", name: "Monochrome", subtitle: "1-Bit Classic", kind: "light", swatchBg: "#ffffff", swatchAccent: "#000000" },
   { id: "blueprint", name: "Blueprint", subtitle: "Cyanotype", kind: "dark", swatchBg: "#081d38", swatchAccent: "#38d9ff" },
   { id: "phosphor", name: "Phosphor", subtitle: "Green CRT", kind: "dark", swatchBg: "#030604", swatchAccent: "#4dff94" },
   { id: "nerv", name: "NERV", subtitle: "MAGI HUD", kind: "dark", swatchBg: "#0a0c12", swatchAccent: "#ff3b30" },

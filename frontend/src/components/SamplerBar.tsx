@@ -56,9 +56,9 @@ export const SamplerBar: React.FC<SamplerBarProps> = ({
             className="btn-primary btn-sm"
             disabled={!modelReady}
             onClick={onSprout}
-            title={modelReady ? "Generate parallel branches (⌘↵)" : "Waiting for model to finish loading…"}
+            title={modelReady ? "Generate parallel branches (Ctrl+Enter)" : "Waiting for model to finish loading…"}
           >
-            <GitBranch size={13} /> {modelReady ? "Branch" : "Loading…"} {modelReady && <kbd>⌘↵</kbd>}
+            <GitBranch size={13} /> {modelReady ? "Branch" : "Loading…"} {modelReady && <kbd>Ctrl+Enter</kbd>}
           </button>
         )}
 

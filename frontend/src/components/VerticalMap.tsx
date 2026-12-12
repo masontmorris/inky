@@ -648,7 +648,7 @@ export const VerticalMap: React.FC<VerticalMapProps> = ({
               onClick={() => onEnterLoom?.(tree.activeNodeId)}
               title="Open selected turn in Write view (Enter)"
             >
-              Open <kbd>↵</kbd>
+              Open <kbd>Enter</kbd>
             </button>
             <button
               className={`btn-ghost btn-xs ${
@@ -672,7 +672,7 @@ export const VerticalMap: React.FC<VerticalMapProps> = ({
               <button
                 className="btn-ghost btn-xs danger-text"
                 onClick={() => onDeleteNode?.(tree.activeNodeId)}
-                title="Delete branch (⌘Z to undo)"
+                title="Delete branch (Ctrl+Z to undo)"
               >
                 <Trash2 size={13} />
               </button>
