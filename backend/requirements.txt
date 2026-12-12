@@ -1,8 +1,7 @@
-# Inky backend dependencies (Apple Silicon / MLX)
+# Inky backend dependencies (Windows, native engine loaded from inky.dll)
+numpy>=1.26
 fastapi>=0.115.0
-uvicorn[standard]>=0.32.0
+uvicorn>=0.32.0
 pydantic>=2.9.0
-huggingface-hub>=0.26.0
-mlx>=0.24.0
-# Native Metal support for thinkingmachines/Inkling-2-Mini-Base (inkling2_loop)
-mlx-lm @ git+https://github.com/ml-explore/mlx-lm.git@refs/pull/2086/head
+# fastapi.testclient needs httpx
+httpx>=0.27.0

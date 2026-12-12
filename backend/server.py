@@ -22,9 +22,8 @@ import store
 
 
 engine = InklingLoomEngine(model_id=os.environ.get("INKLING_MODEL_ID", MODEL_ID))
-# Pin all MLX Metal operations to a single persistent worker thread so
-# thread-local GPU streams remain valid across cached KV arrays & requests.
-gpu_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx-gpu")
+
+gpu_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="llama-gpu")
 
 
 @asynccontextmanager
@@ -33,6 +32,8 @@ async def lifespan(app: FastAPI):
     if os.environ.get("INKLING_LAZY_LOAD", "0") != "1":
         gpu_executor.submit(_safe_load_model)
     yield
+    if engine.model:
+        await asyncio.get_running_loop().run_in_executor(gpu_executor, engine.model.close)
     gpu_executor.shutdown(wait=False)
 
 
@@ -349,7 +350,7 @@ if FRONTEND_DIST.exists():
     async def serve_spa(full_path: str):
         if full_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="Not found")
-        target = FRONTEND_DIST / full_path
-        if target.is_file():
+        target = (FRONTEND_DIST / full_path).resolve()
+        if target.is_relative_to(FRONTEND_DIST.resolve()) and target.is_file():
             return FileResponse(target)
         return FileResponse(FRONTEND_DIST / "index.html")

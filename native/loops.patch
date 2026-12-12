@@ -1,0 +1,71 @@
+diff --git a/src/llama-context.h b/src/llama-context.h
+index b036d46..dd23161 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -241,6 +241,14 @@ struct llama_context {
+             int64_t                          ndata_in_loop,
+             int64_t                          t_loop_start);
+ 
++    void inky_set_passes(uint32_t passes) {
++        if (cparams.inky_passes != passes) {
++            synchronize();
++            gf_res_prev_active = nullptr;
++            cparams.inky_passes = passes;
++        }
++    }
++
+ private:
+     //
+     // output
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 096c3d8..4bb8ab4 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -8,6 +8,7 @@
+ #define LLAMA_MAX_SEQ 256
+ 
+ struct llama_cparams {
++    uint32_t inky_passes = 0;
+     uint32_t n_ctx;           // context size used during inference
+     uint32_t n_ctx_seq;       // context for a single sequence
+     uint32_t n_batch;
+diff --git a/src/models/inkling2-loop.cpp b/src/models/inkling2-loop.cpp
+index 6d6732f..f86d128 100644
+--- a/src/models/inkling2-loop.cpp
++++ b/src/models/inkling2-loop.cpp
+@@ -1,4 +1,5 @@
+ #include "models.h"
++#include "../llama-memory-hybrid-iswa.h"
+ 
+ int llama_model_inkling2_loop::layer_phys(int il) const {
+     return il < n_phys ? il : core_start + (il - n_phys) % (core_end - core_start);
+@@ -21,7 +22,7 @@ void llama_model_inkling2_loop::load_arch_hparams(llama_model_loader & ml) {
+         throw std::runtime_error(format("inkling2_loop: invalid loop core [%u, %u) with block size %u, %u passes or gate rank %u for %d layers",
+                 core_start, core_end, block, n_passes, gate_rank, n_phys));
+     }
+-    const size_t n_slot = n_phys + (size_t) (n_passes - 1)*(core_end - core_start);
++    const size_t n_slot = n_phys + (size_t) (std::max(n_passes, 6u) - 1)*(core_end - core_start);
+     if (n_slot > LLAMA_MAX_LAYERS) {
+         throw std::runtime_error(format("inkling2_loop: %zu cache slots exceed the maximum of %d", n_slot, LLAMA_MAX_LAYERS));
+     }
+@@ -92,7 +93,7 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
+     // every pass starts from the prelude output
+     auto * prelude = cur;
+     const auto prelude_blocks = blocks;
+-    for (uint32_t pass = 0; pass < m.n_passes; ++pass) {
++    for (uint32_t pass = 0; pass < (cparams.inky_passes ? cparams.inky_passes : m.n_passes); ++pass) {
+         // the bank of the previous pass: its blocks after the first core block, and its output
+         std::vector<ggml_tensor *> bank;
+         ggml_tensor * bank_out = nullptr;
+@@ -118,6 +119,10 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
+         res->t_layer_inp[visit++] = cur;
+         cur = build_layer(il, il, cur, blocks);
+     }
+-    GGML_ASSERT(visit == n_layer);
++    // The recurrent allocator moves inactive sequences too. Preserve their
++    // convolution histories when another lane runs fewer loop passes.
++    for (int il = visit; il < n_layer; ++il) {
++        build_rs(recr, recr->mctx->get_r_l(il), hparams.n_embd_r(), ubatch.n_seqs);
++    }
+     build_output(cur, blocks);
+ }

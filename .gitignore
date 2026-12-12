@@ -1,8 +1,13 @@
 # Python / virtualenvs
 backend/.venv/
+.venv/
 backend/__pycache__/
 **/__pycache__/
 *.py[cod]
+
+# Native engine build output and model weights
+native/bin/
+*.gguf
 
 # Local user documents / looms (never commit private writing!)
 backend/data/
@@ -17,3 +22,5 @@ frontend/dist/
 *.swp
 .vscode/
 .idea/
+native/build/
+*.gguf.part

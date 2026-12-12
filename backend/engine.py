@@ -1,132 +1,21 @@
-"""Custom MLX inference engine for Inkling-2-Mini-Base Loom.
-
-Features:
-- Native MLX execution of thinkingmachines/Inkling-2-Mini-Base (inkling2_loop)
-- Prefix-shared KV + Short-Conv cache LRU store (zero-copy container cloning)
-- True GPU-batched parallel branch generation with automatic sequential fallback
-- Exact per-token logprobs, top-K alternatives, and Shannon entropy
-- Click-any-token forced first-token branching
-- Loop-pass override (1-4 passes) and Loop-Lens next-token introspection (Pass 1 -> 2 -> 3)
-"""
+"""Windows Inkling inference using a shared llama.cpp context."""
 
 from __future__ import annotations
 
-import copy
+import codecs
 import math
 import threading
 import time
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Generator, Iterable
+from typing import Any
 
-import mlx.core as mx
-from mlx_lm import load as mlx_load
-from mlx_lm.models.cache import (
-    ArraysCache,
-    CacheList,
-    KVCache,
-    RotatingKVCache,
-    make_prompt_cache,
-)
+import numpy as np
+
+from native import Native, normalize
 
 MODEL_ID = "thinkingmachines/Inkling-2-Mini-Base"
-
-
-def _clone_single_cache(c: Any) -> Any:
-    """Safely clone an MLX cache object without copying underlying immutable arrays."""
-    if isinstance(c, CacheList):
-        return CacheList(*(_clone_single_cache(sub) for sub in c.caches))
-    if isinstance(c, KVCache):
-        out = KVCache()
-        out.keys = c.keys
-        out.values = c.values
-        out.offset = c.offset
-        return out
-    if isinstance(c, RotatingKVCache):
-        out = RotatingKVCache(max_size=c.max_size, keep=c.keep)
-        out.keys = c.keys
-        out.values = c.values
-        out.offset = c.offset
-        out._idx = c._idx
-        return out
-    if isinstance(c, ArraysCache):
-        out = ArraysCache(len(c.cache))
-        out.cache = list(c.cache)
-        out.left_padding = c.left_padding
-        out.lengths = c.lengths
-        return out
-    # Generic fallback via state round-trip
-    return type(c).from_state(copy.deepcopy(c.state))
-
-
-def clone_prompt_cache(cache: list[Any]) -> list[Any]:
-    return [_clone_single_cache(c) for c in cache]
-
-
-class PrefixCacheStore:
-    """LRU store of (num_passes, token_ids_tuple) -> prompt_cache."""
-
-    def __init__(self, max_entries: int = 24):
-        self.max_entries = max_entries
-        self._store: OrderedDict[tuple[int, tuple[int, ...]], list[Any]] = OrderedDict()
-
-    def clear(self) -> None:
-        self._store.clear()
-        mx.clear_cache()
-
-    def __len__(self) -> int:
-        return len(self._store)
-
-    def total_bytes(self) -> int:
-        total = 0
-        for cache in self._store.values():
-            for c in cache:
-                try:
-                    total += c.nbytes
-                except Exception:
-                    pass
-        return total
-
-    def get_longest_prefix(
-        self, num_passes: int, token_ids: list[int]
-    ) -> tuple[int, list[Any] | None]:
-        """Find the longest cached exact prefix <= len(token_ids)."""
-        n = len(token_ids)
-        if n == 0:
-            return 0, None
-
-        # Fast exact check first
-        exact_key = (num_passes, tuple(token_ids))
-        if exact_key in self._store:
-            self._store.move_to_end(exact_key)
-            return n, clone_prompt_cache(self._store[exact_key])
-
-        best_len = 0
-        best_key = None
-        for key in self._store.keys():
-            kp, ktoks = key
-            if kp != num_passes:
-                continue
-            klen = len(ktoks)
-            if klen <= best_len or klen > n:
-                continue
-            if tuple(token_ids[:klen]) == ktoks:
-                best_len = klen
-                best_key = key
-
-        if best_key is not None:
-            self._store.move_to_end(best_key)
-            return best_len, clone_prompt_cache(self._store[best_key])
-        return 0, None
-
-    def put(self, num_passes: int, token_ids: list[int], cache: list[Any]) -> None:
-        if not token_ids:
-            return
-        key = (num_passes, tuple(token_ids))
-        self._store[key] = clone_prompt_cache(cache)
-        self._store.move_to_end(key)
-        while len(self._store) > self.max_entries:
-            self._store.popitem(last=False)
 
 
 @dataclass
@@ -148,77 +37,48 @@ class SampleParams:
 
 
 def _apply_repetition_penalty(
-    logits: mx.array, history_ids: list[int], penalty: float
-) -> mx.array:
+    logits: np.ndarray, history_ids: list[int], penalty: float
+) -> np.ndarray:
     if penalty == 1.0 or not history_ids:
         return logits
     # Apply to last 128 tokens for speed and locality
     recent = list(set(history_ids[-128:]))
-    idx = mx.array(recent, dtype=mx.int32)
+    idx = np.array(recent, dtype=np.int32)
     selected = logits[idx]
-    adjusted = mx.where(selected < 0, selected * penalty, selected / penalty)
-    # Scatter update via mask or index assignment
-    out = mx.array(logits)
+    adjusted = np.where(selected < 0, selected * penalty, selected / penalty)
+
+    out = np.array(logits)
     out[idx] = adjusted
     return out
 
 
-def _sample_one(
-    logprobs_1d: mx.array,
-    temperature: float,
-    top_p: float,
-    min_p: float,
-    top_k: int,
-) -> int:
-    """Sample a single token id from 1D logprobs vector."""
-    if temperature <= 1e-5:
-        return int(mx.argmax(logprobs_1d).item())
-
-    scaled = logprobs_1d / temperature
-    scaled = scaled - mx.logsumexp(scaled)
-    probs = mx.exp(scaled)
-
-    # Min-P filter
-    if min_p > 0.0:
-        max_p = mx.max(probs)
-        threshold = max_p * min_p
-        scaled = mx.where(probs >= threshold, scaled, mx.array(-1e9, dtype=scaled.dtype))
-
-    # Top-K filter
-    if top_k > 0 and top_k < scaled.shape[0]:
-        top_vals = mx.topk(scaled, top_k)
-        kth = mx.min(top_vals)
-        scaled = mx.where(scaled >= kth, scaled, mx.array(-1e9, dtype=scaled.dtype))
-
-    # Top-P (nucleus) filter
-    if 0.0 < top_p < 1.0:
-        sorted_indices = mx.argsort(-scaled)
-        sorted_probs = mx.exp(scaled[sorted_indices] - mx.logsumexp(scaled))
-        cum_probs = mx.cumsum(sorted_probs)
-        # Keep tokens up to and including the first one crossing top_p
-        keep_mask = (cum_probs - sorted_probs) < top_p
-        # Always keep top-1
-        keep_count = int(mx.sum(keep_mask).item())
-        keep_count = max(1, keep_count)
-        kept_indices = sorted_indices[:keep_count]
-        kept_logits = scaled[kept_indices]
-        picked_pos = int(mx.random.categorical(kept_logits).item())
-        return int(kept_indices[picked_pos].item())
-
-    return int(mx.random.categorical(scaled).item())
+def _sample_one(lp, params, rng):
+    if params.temperature <= 1e-5:
+        return int(lp.argmax())
+    weights = np.exp((lp - lp.max()) / params.temperature)
+    ids = np.flatnonzero(weights >= params.min_p)
+    if params.top_k and params.top_k < len(ids):
+        cutoff = np.partition(weights[ids], -params.top_k)[-params.top_k]
+        ids = ids[weights[ids] >= cutoff]
+    if 0 < params.top_p < 1:
+        ids = ids[np.argsort(-weights[ids])]
+        cdf = np.cumsum(weights[ids], dtype=np.float64)
+        ids = ids[: 1 + np.searchsorted(cdf, params.top_p * cdf[-1])]
+    probs = weights[ids].astype(np.float64)
+    return int(rng.choice(ids, p=probs / probs.sum()))
 
 
 def _extract_token_stats(
-    logprobs_1d: mx.array,
+    logprobs_1d: np.ndarray,
     chosen_id: int,
     top_k: int,
     decode_fn,
 ) -> dict[str, Any]:
     """Compute chosen token logprob/prob, Shannon entropy (bits), and top-K alternatives."""
     # Entropy in bits: H = -sum(p * log2(p))
-    probs = mx.exp(logprobs_1d)
+    probs = np.exp(logprobs_1d)
     # Clamp to avoid 0 * -inf
-    entropy_nats = -mx.sum(mx.where(probs > 1e-12, probs * logprobs_1d, 0.0))
+    entropy_nats = -np.sum(np.where(probs > 1e-12, probs * logprobs_1d, 0.0))
     entropy_bits = float(entropy_nats.item()) / math.log(2.0)
 
     chosen_lp = float(logprobs_1d[chosen_id].item())
@@ -226,9 +86,9 @@ def _extract_token_stats(
 
     k = max(1, min(top_k, int(logprobs_1d.shape[0])))
     # argpartition for fast top-k on 200k vocab
-    part_idx = mx.argpartition(-logprobs_1d, kth=k - 1)[:k]
+    part_idx = np.argpartition(-logprobs_1d, kth=k - 1)[:k]
     part_vals = logprobs_1d[part_idx]
-    order = mx.argsort(-part_vals)
+    order = np.argsort(-part_vals)
     top_ids = part_idx[order].tolist()
     top_lps = part_vals[order].tolist()
 
@@ -252,188 +112,164 @@ def _extract_token_stats(
 
 
 class RawStreamDetokenizer:
-    """Lossless streaming detokenizer for base-model looming (never strips leading spaces)."""
+    def __init__(self, model):
+        self.model = model
+        self.decoder = codecs.getincrementaldecoder("utf8")("backslashreplace")
+        self.emitted = ""
 
-    def __init__(self, tokenizer):
-        self.tokenizer = tokenizer
-        self.tokens: list[int] = []
-        self.emitted: str = ""
-        self.last_segment: str = ""
+    def add_token(self, token):
+        segment = self.decoder.decode(self.model.piece(token))
+        self.emitted += segment
+        return segment
 
-    def add_token(self, token_id: int) -> None:
-        self.tokens.append(token_id)
-        decoded = self.tokenizer.decode(self.tokens)
-        if decoded.endswith("\ufffd"):
-            # Wait for remaining UTF-8 bytes of a multi-byte character
-            self.last_segment = ""
+
+class PrefixCache(OrderedDict):
+    def __init__(self, engine):
+        super().__init__()
+        self.engine = engine
+
+    def clear(self):
+        if self.engine.model:
+            for lane in range(24):
+                self.engine.model.copy(-1, lane)
+        super().clear()
+
+    def evict_oldest(self):
+        if not self:
+            return False
+        _, (slot, _) = self.popitem(last=False)
+        self.engine.model.copy(-1, slot)
+        return True
+
+    def save(self, passes, ids, lane, lp):
+        key = passes, tuple(ids)
+        if key in self:
+            self.move_to_end(key)
             return
-        if decoded.startswith(self.emitted):
-            self.last_segment = decoded[len(self.emitted) :]
-            self.emitted = decoded
+        if len(self) == 8:
+            _, (slot, _) = self.popitem(last=False)
         else:
-            # Rare fallback if prefix changed
-            self.last_segment = decoded[len(self.emitted) :]
-            self.emitted = decoded
+            used = {slot for slot, _ in self.values()}
+            slot = next(i for i in range(16, 24) if i not in used)
+        self.engine.model.copy(lane, slot)
+        self[key] = slot, lp.copy()
 
 
 class InklingLoomEngine:
-    def __init__(self, model_id: str = MODEL_ID):
+    def __init__(self, model_id=MODEL_ID):
         self.model_id = model_id
-        self.model = None
-        self.tokenizer = None
-        self.bos_token_id: int | None = None
-        self.status = "idle"  # idle | loading | ready | error
-        self.error: str | None = None
-        self.load_seconds: float | None = None
-        self.default_num_passes: int = 3
-        self.supports_batch: bool | None = None
-        self.prefix_cache = PrefixCacheStore(max_entries=24)
+        self.model = self.error = self.load_seconds = None
+        self.status = "idle"
+        self.default_num_passes = 3
+        self.bos_token_id = self.eos_token_id = None
+        self.prefix_cache = PrefixCache(self)
         self._gpu_lock = threading.Lock()
-        self._token_decode_cache: dict[int, str] = {}
 
-    def load_model(self) -> None:
-        if self.status in ("loading", "ready"):
-            return
-        self.status = "loading"
-        self.error = None
-        t0 = time.perf_counter()
-        try:
-            model, tokenizer = mlx_load(self.model_id)
-            self.model = model
-            self.tokenizer = tokenizer
-            bos = getattr(tokenizer, "bos_token_id", None)
-            if bos is None:
-                try:
-                    cand = tokenizer.convert_tokens_to_ids("<|begin_of_text|>")
-                    if isinstance(cand, int) and cand >= 0:
-                        bos = cand
-                except Exception:
-                    pass
-            self.bos_token_id = int(bos) if bos is not None else None
-            loop_cfg = getattr(model.args.text, "loop_config", None)
-            if loop_cfg and "num_passes" in loop_cfg:
-                self.default_num_passes = int(loop_cfg["num_passes"])
-            self.load_seconds = round(time.perf_counter() - t0, 2)
-            self.status = "ready"
-        except Exception as exc:
-            self.error = str(exc)
-            self.status = "error"
-            raise
+    def load_model(self):
+        with self._gpu_lock:
+            if self.status == "ready":
+                return
+            self.status, self.error = "loading", None
+            start = time.perf_counter()
+            try:
+                self.model = Native(self.prefix_cache.evict_oldest)
+                self.bos_token_id = self.model.bos if self.model.bos >= 0 else None
+                self.eos_token_id = self.model.eos if self.model.eos >= 0 else None
+                self.load_seconds = round(time.perf_counter() - start, 2)
+                self.status = "ready"
+            except Exception as exc:
+                self.status, self.error = "error", str(exc)
+                raise
 
-    def get_status(self) -> dict[str, Any]:
-        active_gb = 0.0
-        peak_gb = 0.0
-        try:
-            active_gb = round(mx.get_active_memory() / (1024**3), 2)
-            peak_gb = round(mx.get_peak_memory() / (1024**3), 2)
-        except Exception:
-            pass
+    def get_status(self):
         return {
             "status": self.status,
+            "contextTokens": self.model.limit if self.model else None,
+            "sharedKV": self.model.shared if self.model else None,
             "error": self.error,
             "modelId": self.model_id,
             "loadSeconds": self.load_seconds,
-            "defaultNumPasses": self.default_num_passes,
+            "defaultNumPasses": 3,
             "bosTokenId": self.bos_token_id,
-            "eosTokenId": getattr(self.tokenizer, "eos_token_id", None) if self.tokenizer else None,
-            "activeMemoryGb": active_gb,
-            "peakMemoryGb": peak_gb,
+            "eosTokenId": self.eos_token_id,
+            "activeMemoryGb": round(self.model.active / 2**30, 2) if self.model else 0,
+            "peakMemoryGb": round(self.model.peak / 2**30, 2) if self.model else 0,
             "prefixCacheEntries": len(self.prefix_cache),
-            "prefixCacheMb": round(self.prefix_cache.total_bytes() / (1024**2), 1),
-            "batchedDecode": self.supports_batch,
+            "prefixCacheMb": round(
+                sum(
+                    lp.nbytes + self.model.slot_bytes
+                    for _, lp in list(self.prefix_cache.values())
+                )
+                / 2**20,
+                1,
+            ),
+            "batchedDecode": self.model.batched if self.status == "ready" else None,
         }
 
-    def decode_single_token(self, token_id: int) -> str:
-        cached = self._token_decode_cache.get(token_id)
-        if cached is not None:
-            return cached
-        try:
-            text = self.tokenizer.decode([token_id])
-        except Exception:
-            text = f"<{token_id}>"
-        if len(self._token_decode_cache) < 65536:
-            self._token_decode_cache[token_id] = text
-        return text
+    def decode_single_token(self, token_id):
+        return self.model.piece(token_id).decode("utf8", "backslashreplace")
 
     def _new_stream_detokenizer(self):
-        return RawStreamDetokenizer(self.tokenizer)
+        return RawStreamDetokenizer(self.model)
 
     def encode_prompt(self, text: str, prepend_bos: bool = True) -> list[int]:
-        assert self.tokenizer is not None
-        ids = self.tokenizer.encode(text, add_special_tokens=False)
+        ids = self.model.encode(text)
         bos = self.bos_token_id
-        if prepend_bos and bos is not None:
-            if not ids or ids[0] != bos:
-                ids = [int(bos)] + ids
+        if prepend_bos and bos is not None and (not ids or ids[0] != bos):
+            ids = [int(bos)] + ids
         if not ids:
             if bos is not None:
                 ids = [int(bos)]
             else:
-                ids = self.tokenizer.encode("\n", add_special_tokens=False)
+                ids = self.model.encode("\n")
         return [int(x) for x in ids]
 
-    def tokenize_text(self, text: str, prepend_bos: bool = False) -> list[dict[str, Any]]:
+    def tokenize_text(
+        self, text: str, prepend_bos: bool = False
+    ) -> list[dict[str, Any]]:
         ids = self.encode_prompt(text, prepend_bos=prepend_bos)
         return [{"id": tid, "text": self.decode_single_token(tid)} for tid in ids]
 
-    def _set_num_passes(self, num_passes: int) -> int:
-        loop_cfg = getattr(self.model.args.text, "loop_config", None)
-        if loop_cfg is None:
-            return self.default_num_passes
-        prev = int(loop_cfg["num_passes"])
-        loop_cfg["num_passes"] = max(1, min(6, int(num_passes)))
-        return prev
+    @contextmanager
+    def _request(self):
+        with self._gpu_lock:
+            if self.status != "ready":
+                raise RuntimeError("Model not ready")
+            try:
+                yield
+            finally:
+                for lane in range(16):
+                    if self.model.lengths[lane]:
+                        self.model.copy(-1, lane)
 
-    def _prefill_to_cache(
-        self,
-        token_ids: list[int],
-        num_passes: int,
-        prefill_step_size: int = 1024,
-    ) -> tuple[list[Any], int, float]:
-        """Prefill `token_ids` into a cache (reusing longest cached prefix).
-
-        Returns (cache_after_all_token_ids, cached_prefix_len, prefill_ms).
-        """
-        t0 = time.perf_counter()
-        cached_len, cache = self.prefix_cache.get_longest_prefix(num_passes, token_ids)
-        if cache is None:
-            cache = make_prompt_cache(self.model)
-            cached_len = 0
-
-        remaining = token_ids[cached_len:]
-        pos = 0
-        while pos < len(remaining):
-            chunk = remaining[pos : pos + prefill_step_size]
-            x = mx.array(chunk, dtype=mx.int32)[None]
-            self.model(x, cache=cache)
-            mx.eval([c.state for c in cache])
-            pos += len(chunk)
-
-        if remaining:
-            self.prefix_cache.put(num_passes, token_ids, cache)
-
-        prefill_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-        return cache, cached_len, prefill_ms
-
-    def _eval_last_token_logits(
-        self, prompt_ids: list[int], num_passes: int
-    ) -> tuple[mx.array, list[Any], int, float]:
-        """Prefill prompt_ids[:-1] (cached), then evaluate prompt_ids[-1] to get next-token logprobs & full cache."""
-        t0 = time.perf_counter()
-        if len(prompt_ids) > 1:
-            prefix = prompt_ids[:-1]
-            cache, cached_len, _ = self._prefill_to_cache(prefix, num_passes)
+    def _prefill(self, ids, passes, lane=0):
+        start = time.perf_counter()
+        cache = self.prefix_cache
+        key = max(
+            (k for k in cache if k[0] == passes and tuple(ids[: len(k[1])]) == k[1]),
+            key=lambda k: len(k[1]),
+            default=None,
+        )
+        cached = 0
+        if key:
+            slot, lp = cache[key]
+            cache.move_to_end(key)
+            self.model.copy(slot, lane)
+            cached = len(key[1])
         else:
-            cache = make_prompt_cache(self.model)
-            cached_len = 0
-
-        last_tok = mx.array([[prompt_ids[-1]]], dtype=mx.int32)
-        logits = self.model(last_tok, cache=cache)[:, -1, :].squeeze(0)
-        logprobs = logits - mx.logsumexp(logits)
-        mx.eval(logprobs, [c.state for c in cache])
-        self.prefix_cache.put(num_passes, prompt_ids, cache)
-        prefill_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-        return logprobs, cache, cached_len, prefill_ms
+            self.model.copy(-1, lane)
+        # Keep the last complete chunk before a long prompt's tail so edits
+        # can reuse it even when the full prompt no longer matches.
+        for i in range(cached, len(ids), 128):
+            end = min(i + 128, len(ids))
+            checkpoint = end == len(ids) or (
+                self.model.shared and end >= 512 and len(ids) - end <= 128
+            )
+            result = self.model.decode(passes, [lane], ids[i:end], checkpoint)
+            if checkpoint:
+                lp = result[0]
+                cache.save(passes, ids[:end], lane, lp)
+        return lp, lane, cached, round((time.perf_counter() - start) * 1000, 1)
 
     def probe_next_tokens(
         self,
@@ -444,381 +280,169 @@ class InklingLoomEngine:
         prepend_bos: bool = True,
     ) -> dict[str, Any]:
         """Return exact next-token probability distribution (and optional Loop-Lens Pass 1/2/3 comparison)."""
-        if self.status != "ready":
-            raise RuntimeError(f"Model not ready (status={self.status})")
 
-        with self._gpu_lock:
-            prompt_ids = self.encode_prompt(prompt_text, prepend_bos=prepend_bos)
-            prev_passes = self.default_num_passes
-            try:
-                if not loop_lens:
-                    prev_passes = self._set_num_passes(num_passes)
-                    logprobs, _, cached_len, prefill_ms = self._eval_last_token_logits(
-                        prompt_ids, num_passes
-                    )
-                    top_id = int(mx.argmax(logprobs).item())
-                    stats = _extract_token_stats(
-                        logprobs, top_id, top_k, self.decode_single_token
-                    )
-                    return {
-                        "promptTokens": len(prompt_ids),
-                        "cachedTokens": cached_len,
-                        "prefillMs": prefill_ms,
-                        "numPasses": num_passes,
+        with self._request():
+            ids = self.encode_prompt(prompt_text, prepend_bos)
+            start = time.perf_counter()
+            rows = []
+            for count in (1, 2, 3) if loop_lens else (num_passes,):
+                lp, _, cached, ms = self._prefill(ids, count)
+                stats = _extract_token_stats(
+                    lp, lp.argmax(), top_k, self.decode_single_token
+                )
+                rows.append(
+                    {
+                        "numPasses": count,
+                        "prefillMs": ms,
                         "entropy": stats["entropy"],
                         "topK": stats["top_k"],
                     }
-
-                # Loop-Lens: inspect Pass 1, Pass 2, Pass 3
-                passes_out = []
-                t_all = time.perf_counter()
-                for p in (1, 2, 3):
-                    self._set_num_passes(p)
-                    logprobs, _, cached_len, prefill_ms = self._eval_last_token_logits(
-                        prompt_ids, p
-                    )
-                    top_id = int(mx.argmax(logprobs).item())
-                    stats = _extract_token_stats(
-                        logprobs, top_id, top_k, self.decode_single_token
-                    )
-                    passes_out.append(
-                        {
-                            "numPasses": p,
-                            "prefillMs": prefill_ms,
-                            "entropy": stats["entropy"],
-                            "topK": stats["top_k"],
-                        }
-                    )
+                )
+            if loop_lens:
                 return {
-                    "promptTokens": len(prompt_ids),
-                    "totalMs": round((time.perf_counter() - t_all) * 1000.0, 1),
-                    "passes": passes_out,
+                    "promptTokens": len(ids),
+                    "totalMs": round((time.perf_counter() - start) * 1000, 1),
+                    "passes": rows,
                 }
-            finally:
-                self._set_num_passes(prev_passes)
+            return dict(promptTokens=len(ids), cachedTokens=cached, **rows[0])
 
-    def _try_merge_caches(self, caches: list[list[Any]]) -> list[Any] | None:
-        if len(caches) == 1:
-            return caches[0]
-        try:
-            merged = [
-                type(caches[0][layer_i]).merge([c[layer_i] for c in caches])
-                for layer_i in range(len(caches[0]))
-            ]
-            return merged
-        except Exception:
-            return None
+    def generate_branches_stream(self, prompt_text, params, cancel_event):
+        return self._stream(prompt_text, params, cancel_event, False)
 
-    def generate_branches_stream(
-        self,
-        prompt_text: str,
-        params: SampleParams,
-        cancel_event: threading.Event,
-    ) -> Generator[dict[str, Any], None, None]:
-        """Stream N parallel sibling continuations from `prompt_text`.
+    def generate_loop_race_stream(self, prompt_text, params, cancel_event):
+        return self._stream(prompt_text, params, cancel_event, True)
 
-        Yields dicts with keys:
-        - {"type": "meta", ...}
-        - {"type": "step", "items": [{branchIndex, tokenId, text, logprob, prob, entropy, topK, finished, finishReason}, ...]}
-        - {"type": "done", ...}
-        """
-        if self.status != "ready":
-            raise RuntimeError(f"Model not ready (status={self.status})")
-
-        n = max(1, min(8, int(params.n)))
-        max_tokens = max(1, min(1024, int(params.max_tokens)))
-        num_passes = max(1, min(6, int(params.num_passes)))
-
-        with self._gpu_lock:
-            prev_passes = self._set_num_passes(num_passes)
-            try:
-                if params.seed is not None:
-                    mx.random.seed(int(params.seed))
-
-                prompt_ids = self.encode_prompt(prompt_text, prepend_bos=params.prepend_bos)
-                # Evaluate prompt to get initial next-token logprobs & parent cache
-                init_logprobs, parent_cache, cached_len, prefill_ms = (
-                    self._eval_last_token_logits(prompt_ids, num_passes)
-                )
-
-                # Optional Loop-Contrastive Steering (alpha != 0): logits_p + alpha * (logits_p - logits_1)
-                use_contrastive = abs(params.loop_alpha) > 1e-4 and num_passes != 1
-                parent_cache_p1 = None
-                if use_contrastive:
-                    self._set_num_passes(1)
-                    init_lp_p1, parent_cache_p1, _, _ = self._eval_last_token_logits(prompt_ids, 1)
-                    self._set_num_passes(num_passes)
-                    steered = init_logprobs + params.loop_alpha * (init_logprobs - init_lp_p1)
-                    init_logprobs = steered - mx.logsumexp(steered)
-                    mx.eval(init_logprobs)
-
-                yield {
-                    "type": "meta",
-                    "promptTokens": len(prompt_ids),
-                    "cachedTokens": cached_len,
-                    "prefillMs": prefill_ms,
-                    "n": n,
-                    "numPasses": num_passes,
-                }
-
-                eos_id = getattr(self.tokenizer, "eos_token_id", None)
-                stop_strings = [s for s in params.stop_strings if s]
-
-                # Per-branch tracking
-                branch_tokens: list[list[int]] = [[] for _ in range(n)]
-                branch_texts: list[str] = ["" for _ in range(n)]
-                branch_detoks = [self._new_stream_detokenizer() for _ in range(n)]
-                branch_done: list[bool] = [False] * n
-                branch_finish_reason: list[str | None] = [None] * n
-
-                t_gen_start = time.perf_counter()
-                total_generated_tokens = 0
-
-                # Step 0: Sample first token for each branch directly from init_logprobs!
-                # (Or use forced_first_token_id when doing click-any-token surgery!)
-                first_step_items = []
-                current_ids: list[int] = []
-                for b in range(n):
-                    lp_b = init_logprobs
-                    if params.repetition_penalty != 1.0:
-                        lp_b = _apply_repetition_penalty(
-                            lp_b, prompt_ids, params.repetition_penalty
-                        )
-                        lp_b = lp_b - mx.logsumexp(lp_b)
-
-                    if params.forced_first_token_id is not None:
-                        tok_id = int(params.forced_first_token_id)
+    def _stream(self, prompt_text, params, cancel_event, race):
+        with self._request():
+            start = time.perf_counter()
+            prompt = self.encode_prompt(prompt_text, params.prepend_bos)
+            rng = np.random.default_rng(
+                None if params.seed is None else params.seed % 2**64
+            )
+            n = 4 if race else max(1, min(8, params.n))
+            limit = max(1, min(512 if race else 1024, params.max_tokens))
+            passes = list(range(1, 5)) if race else [params.num_passes] * n
+            steer = (
+                not race and abs(params.loop_alpha) > 1e-4 and params.num_passes != 1
+            )
+            if self.model.shared:
+                # Equal-depth siblings share the prompt. Each race depth and
+                # the pass-one steering reference have their own history.
+                copies = n if race else 2 if steer else 1
+                generated = n * (2 if steer else 1)
+                needed = copies * len(prompt) + generated * (limit - 1)
+                if needed > self.model.limit:
+                    raise ValueError(
+                        f"This request needs up to {needed} shared tokens. "
+                        f"The pool holds {self.model.limit}. Shorten the prompt or reduce max tokens."
+                    )
+            outputs, baselines = {}, {}
+            cached = 0
+            for i in range(n):
+                if race or i == 0:
+                    outputs[i], _, cached, _ = self._prefill(prompt, passes[i], i)
+                else:
+                    self.model.copy(0, i)
+                    outputs[i] = outputs[0]
+            if steer:
+                baselines[0] = self._prefill(prompt, 1, 8)[0]
+                for i in range(1, n):
+                    self.model.copy(8, 8 + i)
+                    baselines[i] = baselines[0]
+            mode = {"passLevels": passes} if race else {"numPasses": passes[0]}
+            yield dict(
+                type="meta",
+                promptTokens=len(prompt),
+                cachedTokens=0 if race else cached,
+                prefillMs=round((time.perf_counter() - start) * 1000, 1),
+                n=n,
+                **mode,
+            )
+            streams = [self._new_stream_detokenizer() for _ in passes]
+            histories = [[] for _ in passes]
+            active = list(range(n))
+            start = time.perf_counter()
+            for step in range(limit):
+                if cancel_event.is_set() or not active:
+                    break
+                if step:
+                    ids = [histories[i][-1] for i in active]
+                    if race:
+                        for i, token in zip(active, ids):
+                            outputs[i] = self.model.decode(passes[i], [i], [token])[0]
                     else:
-                        tok_id = _sample_one(
-                            lp_b,
-                            params.temperature,
-                            params.top_p,
-                            params.min_p,
-                            params.top_k,
+                        outputs.update(
+                            zip(active, self.model.decode(passes[0], active, ids))
                         )
-
-                    stats = _extract_token_stats(
-                        init_logprobs, tok_id, params.top_logprobs, self.decode_single_token
-                    )
-                    branch_detoks[b].add_token(tok_id)
-                    seg = branch_detoks[b].last_segment
-                    branch_tokens[b].append(tok_id)
-                    branch_texts[b] += seg
-                    current_ids.append(tok_id)
-                    total_generated_tokens += 1
-
-                    if eos_id is not None and tok_id == eos_id:
-                        branch_done[b] = True
-                        branch_finish_reason[b] = "eos"
-                    elif stop_strings and any(s in branch_texts[b] for s in stop_strings):
-                        branch_done[b] = True
-                        branch_finish_reason[b] = "stop"
-
-                    first_step_items.append(
-                        {
-                            "branchIndex": b,
-                            "tokenId": tok_id,
-                            "text": seg,
-                            "tokenStr": self.decode_single_token(tok_id),
-                            "logprob": stats["logprob"],
-                            "prob": stats["prob"],
-                            "entropy": stats["entropy"],
-                            "topK": stats["top_k"],
-                            "finished": branch_done[b],
-                            "finishReason": branch_finish_reason[b],
-                        }
-                    )
-
-                yield {"type": "step", "step": 0, "items": first_step_items}
-
-                if max_tokens <= 1 or all(branch_done) or cancel_event.is_set():
-                    elapsed = max(1e-6, time.perf_counter() - t_gen_start)
-                    yield {
-                        "type": "done",
-                        "totalTokens": total_generated_tokens,
-                        "tokensPerSec": round(total_generated_tokens / elapsed, 1),
-                        "elapsedSec": round(elapsed, 2),
-                        "batched": False,
-                        "cancelled": cancel_event.is_set(),
-                    }
-                    return
-
-                # Prepare caches for steps 1 .. max_tokens - 1
-                branch_caches = [clone_prompt_cache(parent_cache) for _ in range(n)]
-                branch_caches_p1 = (
-                    [clone_prompt_cache(parent_cache_p1) for _ in range(n)]
-                    if use_contrastive and parent_cache_p1 is not None
-                    else None
-                )
-                batched_cache = None
-                batched_cache_p1 = None
-                use_batch = False
-
-                if n > 1 and self.supports_batch is not False:
-                    batched_cache = self._try_merge_caches(branch_caches)
-                    if batched_cache is not None:
-                        use_batch = True
-                        if branch_caches_p1 is not None:
-                            batched_cache_p1 = self._try_merge_caches(branch_caches_p1)
-                            if batched_cache_p1 is None:
-                                use_batch = False
-                                batched_cache = None
-
-                # Helper to run one forward step across all N branches (batched or sequential fallback)
-                def forward_all(tok_ids: list[int]) -> list[mx.array]:
-                    nonlocal use_batch, batched_cache, batched_cache_p1, branch_caches, branch_caches_p1
-                    if use_batch and batched_cache is not None:
-                        try:
-                            x = mx.array(tok_ids, dtype=mx.int32)[:, None]
-                            self._set_num_passes(num_passes)
-                            logits = self.model(x, cache=batched_cache)[:, -1, :]
-                            lps = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-                            if use_contrastive and batched_cache_p1 is not None:
-                                self._set_num_passes(1)
-                                logits1 = self.model(x, cache=batched_cache_p1)[:, -1, :]
-                                lps1 = logits1 - mx.logsumexp(logits1, axis=-1, keepdims=True)
-                                self._set_num_passes(num_passes)
-                                steered = lps + params.loop_alpha * (lps - lps1)
-                                lps = steered - mx.logsumexp(steered, axis=-1, keepdims=True)
-                            mx.eval(lps)
-                            self.supports_batch = True
-                            return [lps[i] for i in range(n)]
-                        except Exception:
-                            # Seamless fallback to sequential per-branch caches if custom kernel doesn't support B > 1
-                            self.supports_batch = False
-                            use_batch = False
-                            batched_cache = None
-                            batched_cache_p1 = None
-                            branch_caches = [clone_prompt_cache(parent_cache) for _ in range(n)]
-                            replayed_len = len(branch_tokens[0]) - 1
-                            if replayed_len > 0:
-                                for bi in range(n):
-                                    rx = mx.array(branch_tokens[bi][:replayed_len], dtype=mx.int32)[None]
-                                    self.model(rx, cache=branch_caches[bi])
-                                    mx.eval([c.state for c in branch_caches[bi]])
-
-                    out_lps: list[mx.array] = []
-                    for bi in range(n):
-                        if branch_done[bi]:
-                            out_lps.append(mx.zeros((1,), dtype=mx.float32))
-                            continue
-                        x = mx.array([[tok_ids[bi]]], dtype=mx.int32)
-                        self._set_num_passes(num_passes)
-                        logits = self.model(x, cache=branch_caches[bi])[:, -1, :].squeeze(0)
-                        lp = logits - mx.logsumexp(logits)
-                        if use_contrastive and branch_caches_p1 is not None:
-                            self._set_num_passes(1)
-                            logits1 = self.model(x, cache=branch_caches_p1[bi])[:, -1, :].squeeze(0)
-                            lp1 = logits1 - mx.logsumexp(logits1)
-                            self._set_num_passes(num_passes)
-                            steered = lp + params.loop_alpha * (lp - lp1)
-                            lp = steered - mx.logsumexp(steered)
-                        mx.eval(lp)
-                        out_lps.append(lp)
-                    return out_lps
-
-                # Main decode loop
-                for step in range(1, max_tokens):
-                    if cancel_event.is_set() or all(branch_done):
-                        break
-
-                    step_lps = forward_all(current_ids)
-                    step_items = []
-                    next_ids = list(current_ids)
-
-                    for b in range(n):
-                        if branch_done[b]:
-                            continue
-
-                        raw_lp = step_lps[b]
-                        lp_b = raw_lp
-                        if params.repetition_penalty != 1.0:
-                            lp_b = _apply_repetition_penalty(
-                                lp_b,
-                                prompt_ids + branch_tokens[b],
-                                params.repetition_penalty,
+                        if steer:
+                            rows = self.model.decode(1, [8 + i for i in active], ids)
+                            baselines.update(zip(active, rows))
+                items = []
+                for i in active.copy():
+                    lp = outputs[i]
+                    if steer:
+                        lp = normalize(lp + params.loop_alpha * (lp - baselines[i]))
+                    if (
+                        not step
+                        and not race
+                        and params.forced_first_token_id is not None
+                    ):
+                        token = params.forced_first_token_id
+                        if not 0 <= token < len(lp):
+                            raise ValueError("Invalid forced token ID")
+                    else:
+                        sample = (
+                            lp
+                            if race
+                            else _apply_repetition_penalty(
+                                lp, prompt + histories[i], params.repetition_penalty
                             )
-                            lp_b = lp_b - mx.logsumexp(lp_b)
-
-                        tok_id = _sample_one(
-                            lp_b,
-                            params.temperature,
-                            params.top_p,
-                            params.min_p,
-                            params.top_k,
                         )
-                        stats = _extract_token_stats(
-                            raw_lp, tok_id, params.top_logprobs, self.decode_single_token
-                        )
-                        branch_detoks[b].add_token(tok_id)
-                        seg = branch_detoks[b].last_segment
-                        branch_tokens[b].append(tok_id)
-                        branch_texts[b] += seg
-                        next_ids[b] = tok_id
-                        total_generated_tokens += 1
-
-                        if eos_id is not None and tok_id == eos_id:
-                            branch_done[b] = True
-                            branch_finish_reason[b] = "eos"
-                        elif stop_strings and any(s in branch_texts[b] for s in stop_strings):
-                            branch_done[b] = True
-                            branch_finish_reason[b] = "stop"
-                        elif step == max_tokens - 1:
-                            branch_done[b] = True
-                            branch_finish_reason[b] = "length"
-
-                        step_items.append(
-                            {
-                                "branchIndex": b,
-                                "tokenId": tok_id,
-                                "text": seg,
-                                "tokenStr": self.decode_single_token(tok_id),
-                                "logprob": stats["logprob"],
-                                "prob": stats["prob"],
-                                "entropy": stats["entropy"],
-                                "topK": stats["top_k"],
-                                "finished": branch_done[b],
-                                "finishReason": branch_finish_reason[b],
-                            }
-                        )
-
-                    current_ids = next_ids
-                    if step_items:
-                        yield {"type": "step", "step": step, "items": step_items}
-
-                    if step % 64 == 0:
-                        mx.clear_cache()
-
-                # Finalize detokenizers and persist branch prefix caches for instant next-hop sprouting!
-                if not cancel_event.is_set():
-                    try:
-                        if use_batch and batched_cache is not None:
-                            for b in range(n):
-                                extracted = [c.extract(b) for c in batched_cache]
-                                mx.eval([c.state for c in extracted])
-                                # Cache covers prompt_ids + branch_tokens[b][:-1]
-                                covered = prompt_ids + branch_tokens[b][:-1]
-                                self.prefix_cache.put(num_passes, covered, extracted)
-                        else:
-                            for b in range(n):
-                                mx.eval([c.state for c in branch_caches[b]])
-                                covered = prompt_ids + branch_tokens[b][:-1]
-                                self.prefix_cache.put(num_passes, covered, branch_caches[b])
-                    except Exception:
-                        pass
-
-                elapsed = max(1e-6, time.perf_counter() - t_gen_start)
-                yield {
-                    "type": "done",
-                    "totalTokens": total_generated_tokens,
-                    "tokensPerSec": round(total_generated_tokens / elapsed, 1),
-                    "elapsedSec": round(elapsed, 2),
-                    "batched": use_batch,
-                    "cancelled": cancel_event.is_set(),
-                }
-            finally:
-                self._set_num_passes(prev_passes)
-                mx.clear_cache()
+                        token = _sample_one(sample, params, rng)
+                    stats = _extract_token_stats(
+                        lp, token, params.top_logprobs, self.decode_single_token
+                    )
+                    segment = streams[i].add_token(token)
+                    histories[i].append(token)
+                    reason = None
+                    if token == self.eos_token_id:
+                        reason = "eos"
+                    elif not race and any(
+                        s and s in streams[i].emitted for s in params.stop_strings
+                    ):
+                        reason = "stop"
+                    elif step + 1 == limit:
+                        reason = "length"
+                    if reason:
+                        active.remove(i)
+                        if step and not race:
+                            self.prefix_cache.save(
+                                passes[i], prompt + histories[i][:-1], i, outputs[i]
+                            )
+                    item = dict(
+                        branchIndex=i,
+                        tokenId=token,
+                        text=segment,
+                        tokenStr=self.decode_single_token(token),
+                        finished=bool(reason),
+                        finishReason=reason,
+                        topK=stats.pop("top_k"),
+                        **stats,
+                    )
+                    if race:
+                        item["numPasses"] = passes[i]
+                    items.append(item)
+                yield {"type": "step", "step": step, "items": items}
+            elapsed = max(time.perf_counter() - start, 1e-6)
+            total = sum(map(len, histories))
+            yield {
+                "type": "done",
+                "totalTokens": total,
+                "tokensPerSec": round(total / elapsed, 1),
+                "elapsedSec": round(elapsed, 2),
+                "batched": self.model.batched and not race and n > 1,
+                "cancelled": cancel_event.is_set(),
+            }
 
     def compute_horizon(
         self,
@@ -837,110 +461,89 @@ class InklingLoomEngine:
         rollout_tokens = max(1, min(20, int(rollout_tokens)))
         num_passes = max(1, min(6, int(num_passes)))
 
-        with self._gpu_lock:
-            prev_passes = self._set_num_passes(num_passes)
+        with self._request():
             t0 = time.perf_counter()
-            try:
-                prompt_ids = self.encode_prompt(prompt_text, prepend_bos=prepend_bos)
-                lp_main, parent_cache, cached_len, _ = self._eval_last_token_logits(
-                    prompt_ids, num_passes
+            prompt_ids = self.encode_prompt(prompt_text, prepend_bos=prepend_bos)
+            lp_main, _, cached_len, _ = self._prefill(prompt_ids, num_passes)
+
+            # Optional Pass-1 comparison for loop delta & KL divergence
+            lp_p1 = None
+            kl_bits = None
+            if include_loop_delta and num_passes != 1:
+                lp_p1 = self._prefill(prompt_ids, 1, 8)[0]
+                probs_main = np.exp(lp_main)
+                kl_nats = np.sum(
+                    np.where(probs_main > 1e-12, probs_main * (lp_main - lp_p1), 0.0)
+                )
+                kl_bits = round(max(0.0, float(kl_nats.item()) / math.log(2.0)), 3)
+
+            # Extract top-K initial tokens + entropy
+            top_id = int(np.argmax(lp_main).item())
+            stats = _extract_token_stats(lp_main, top_id, k, self.decode_single_token)
+            candidates = stats["top_k"]
+
+            # Batch-roll out each top-K candidate greedily
+            detoks = [self._new_stream_detokenizer() for _ in candidates]
+            cand_token_ids = [[c["id"]] for c in candidates]
+            for i, c in enumerate(candidates):
+                detoks[i].add_token(c["id"])
+
+            if rollout_tokens > 1 and len(candidates) > 0:
+                eos_id = self.eos_token_id
+                for i in range(1, len(candidates)):
+                    self.model.copy(0, i)
+                cur_ids = [c["id"] for c in candidates]
+                done_flags = [eos_id is not None and cid == eos_id for cid in cur_ids]
+
+                for _ in range(rollout_tokens - 1):
+                    if all(done_flags):
+                        break
+                    active = [i for i, done in enumerate(done_flags) if not done]
+                    rows = self.model.decode(
+                        num_passes, active, [cur_ids[i] for i in active]
+                    )
+                    for bi, ntid in zip(active, rows.argmax(axis=1).tolist()):
+                        if eos_id is not None and ntid == eos_id:
+                            done_flags[bi] = True
+                            continue
+                        cand_token_ids[bi].append(int(ntid))
+                        detoks[bi].add_token(int(ntid))
+                        cur_ids[bi] = int(ntid)
+
+            items = []
+            for i, c in enumerate(candidates):
+                loop_delta = None
+                p1_prob = None
+                if lp_p1 is not None:
+                    p1_prob = round(math.exp(float(lp_p1[c["id"]].item())), 6)
+                    loop_delta = round(c["prob"] - p1_prob, 5)
+                full_preview = detoks[i].emitted
+                first_str = c["text"]
+                rest = full_preview.removeprefix(first_str)
+                items.append(
+                    {
+                        "tokenId": c["id"],
+                        "tokenStr": first_str,
+                        "prob": c["prob"],
+                        "logprob": c["logprob"],
+                        "p1Prob": p1_prob,
+                        "loopDelta": loop_delta,
+                        "preview": full_preview,
+                        "continuation": rest,
+                        "tokenIds": cand_token_ids[i],
+                    }
                 )
 
-                # Optional Pass-1 comparison for loop delta & KL divergence
-                lp_p1 = None
-                kl_bits = None
-                if include_loop_delta and num_passes != 1:
-                    self._set_num_passes(1)
-                    lp_p1, _, _, _ = self._eval_last_token_logits(prompt_ids, 1)
-                    probs_main = mx.exp(lp_main)
-                    kl_nats = mx.sum(
-                        mx.where(probs_main > 1e-12, probs_main * (lp_main - lp_p1), 0.0)
-                    )
-                    kl_bits = round(max(0.0, float(kl_nats.item()) / math.log(2.0)), 3)
-                    self._set_num_passes(num_passes)
-
-                # Extract top-K initial tokens + entropy
-                top_id = int(mx.argmax(lp_main).item())
-                stats = _extract_token_stats(lp_main, top_id, k, self.decode_single_token)
-                candidates = stats["top_k"]
-
-                # Batch-roll out each top-K candidate greedily
-                detoks = [self._new_stream_detokenizer() for _ in candidates]
-                cand_token_ids = [[c["id"]] for c in candidates]
-                for i, c in enumerate(candidates):
-                    detoks[i].add_token(c["id"])
-
-                if rollout_tokens > 1 and len(candidates) > 0:
-                    eos_id = getattr(self.tokenizer, "eos_token_id", None)
-                    clones = [clone_prompt_cache(parent_cache) for _ in candidates]
-                    batched = self._try_merge_caches(clones) if len(candidates) > 1 else clones[0]
-                    cur_ids = [c["id"] for c in candidates]
-                    done_flags = [eos_id is not None and cid == eos_id for cid in cur_ids]
-
-                    for _ in range(rollout_tokens - 1):
-                        if all(done_flags):
-                            break
-                        if batched is not None and len(candidates) > 1:
-                            x = mx.array(cur_ids, dtype=mx.int32)[:, None]
-                            logits = self.model(x, cache=batched)[:, -1, :]
-                            next_toks = mx.argmax(logits, axis=-1).tolist()
-                        else:
-                            next_toks = []
-                            for bi, cid in enumerate(cur_ids):
-                                if done_flags[bi]:
-                                    next_toks.append(cid)
-                                    continue
-                                x = mx.array([[cid]], dtype=mx.int32)
-                                logits = self.model(x, cache=clones[bi])[:, -1, :].squeeze(0)
-                                next_toks.append(int(mx.argmax(logits).item()))
-
-                        for bi, ntid in enumerate(next_toks):
-                            if done_flags[bi]:
-                                continue
-                            if eos_id is not None and ntid == eos_id:
-                                done_flags[bi] = True
-                                continue
-                            cand_token_ids[bi].append(int(ntid))
-                            detoks[bi].add_token(int(ntid))
-                            cur_ids[bi] = int(ntid)
-
-                items = []
-                for i, c in enumerate(candidates):
-                    loop_delta = None
-                    p1_prob = None
-                    if lp_p1 is not None:
-                        p1_prob = round(math.exp(float(lp_p1[c["id"]].item())), 6)
-                        loop_delta = round(c["prob"] - p1_prob, 5)
-                    full_preview = detoks[i].emitted
-                    first_str = c["text"]
-                    rest = full_preview[len(first_str):] if full_preview.startswith(first_str) else full_preview
-                    items.append(
-                        {
-                            "tokenId": c["id"],
-                            "tokenStr": first_str,
-                            "prob": c["prob"],
-                            "logprob": c["logprob"],
-                            "p1Prob": p1_prob,
-                            "loopDelta": loop_delta,
-                            "preview": full_preview,
-                            "continuation": rest,
-                            "tokenIds": cand_token_ids[i],
-                        }
-                    )
-
-                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-                return {
-                    "promptTokens": len(prompt_ids),
-                    "cachedTokens": cached_len,
-                    "elapsedMs": elapsed_ms,
-                    "numPasses": num_passes,
-                    "entropy": stats["entropy"],
-                    "klBits": kl_bits,
-                    "items": items,
-                }
-            finally:
-                self._set_num_passes(prev_passes)
-                mx.clear_cache()
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return {
+                "promptTokens": len(prompt_ids),
+                "cachedTokens": cached_len,
+                "elapsedMs": elapsed_ms,
+                "numPasses": num_passes,
+                "entropy": stats["entropy"],
+                "klBits": kl_bits,
+                "items": items,
+            }
 
     def compute_loop_diff(
         self,
@@ -954,64 +557,41 @@ class InklingLoomEngine:
         if not target_token_ids:
             return {"tokens": [], "elapsedMs": 0.0}
 
-        with self._gpu_lock:
-            prev_passes = self.default_num_passes
+        with self._request():
             t0 = time.perf_counter()
-            try:
-                prefix_ids = self.encode_prompt(prefix_text, prepend_bos=prepend_bos)
-                # We need logits predicting target_token_ids[0..T-1]
-                # Position i predicts target_token_ids[i] from input [prefix_ids[-1], target_token_ids[0..T-2]]
-                eval_inputs = [prefix_ids[-1]] + [int(x) for x in target_token_ids[:-1]]
-                base_prefix = prefix_ids[:-1]
-
-                def run_pass_logprobs(num_p: int) -> mx.array:
-                    self._set_num_passes(num_p)
-                    if base_prefix:
-                        cache, _, _ = self._prefill_to_cache(base_prefix, num_p)
-                    else:
-                        cache = make_prompt_cache(self.model)
-                    x = mx.array(eval_inputs, dtype=mx.int32)[None]
-                    logits = self.model(x, cache=cache)[0]  # (T, V)
-                    lps = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-                    mx.eval(lps)
-                    return lps
-
-                lps_1 = run_pass_logprobs(1)
-                lps_3 = run_pass_logprobs(3)
-
-                p3 = mx.exp(lps_3)
-                kl_nats = mx.sum(mx.where(p3 > 1e-12, p3 * (lps_3 - lps_1), 0.0), axis=-1)
-                kl_bits_arr = (kl_nats / math.log(2.0)).tolist()
-
-                t_idx = mx.arange(len(target_token_ids))
-                tok_mx = mx.array(target_token_ids, dtype=mx.int32)
-                p1_chosen = mx.exp(lps_1[t_idx, tok_mx]).tolist()
-                p3_chosen = mx.exp(lps_3[t_idx, tok_mx]).tolist()
-                top1_p1 = mx.argmax(lps_1, axis=-1).tolist()
-                top1_p3 = mx.argmax(lps_3, axis=-1).tolist()
-
-                out = []
-                for i, tid in enumerate(target_token_ids):
-                    out.append(
-                        {
-                            "tokenId": int(tid),
-                            "klBits": round(max(0.0, float(kl_bits_arr[i])), 4),
-                            "p1Prob": round(float(p1_chosen[i]), 6),
-                            "p3Prob": round(float(p3_chosen[i]), 6),
-                            "probDelta": round(float(p3_chosen[i] - p1_chosen[i]), 6),
-                            "top1Changed": int(top1_p1[i]) != int(top1_p3[i]),
-                            "p1Top1": self.decode_single_token(int(top1_p1[i])),
-                            "p3Top1": self.decode_single_token(int(top1_p3[i])),
-                        }
-                    )
-
-                return {
-                    "elapsedMs": round((time.perf_counter() - t0) * 1000.0, 1),
-                    "tokens": out,
-                }
-            finally:
-                self._set_num_passes(prev_passes)
-                mx.clear_cache()
+            ids = self.encode_prompt(prefix_text, prepend_bos)
+            p1 = self._prefill(ids, 1, 0)[0]
+            p3 = self._prefill(ids, 3, 1)[0]
+            out = []
+            for i, token in enumerate(target_token_ids):
+                if not 0 <= token < self.model.size:
+                    raise ValueError("Invalid target token ID")
+                if i:
+                    prev = [target_token_ids[i - 1]]
+                    p1 = self.model.decode(1, [0], prev)[0]
+                    p3 = self.model.decode(3, [1], prev)[0]
+                probs = np.exp(p3)
+                kl = np.sum(np.where(probs > 1e-12, probs * (p3 - p1), 0.0)) / math.log(
+                    2
+                )
+                a, b = math.exp(p1[token]), math.exp(p3[token])
+                first, last = int(p1.argmax()), int(p3.argmax())
+                out.append(
+                    {
+                        "tokenId": token,
+                        "klBits": round(max(0.0, float(kl)), 4),
+                        "p1Prob": round(a, 6),
+                        "p3Prob": round(b, 6),
+                        "probDelta": round(b - a, 6),
+                        "top1Changed": first != last,
+                        "p1Top1": self.decode_single_token(first),
+                        "p3Top1": self.decode_single_token(last),
+                    }
+                )
+            return {
+                "elapsedMs": round((time.perf_counter() - t0) * 1000, 1),
+                "tokens": out,
+            }
 
     def compute_cone(
         self,
@@ -1030,191 +610,70 @@ class InklingLoomEngine:
         max_children = max(1, min(5, int(max_children)))
         num_passes = max(1, min(6, int(num_passes)))
 
-        with self._gpu_lock:
-            prev_passes = self._set_num_passes(num_passes)
+        with self._request():
             t0 = time.perf_counter()
             expansions = 0
             max_expansions = 36
-            try:
-                prompt_ids = self.encode_prompt(prompt_text, prepend_bos=prepend_bos)
-                root_lp, root_cache, cached_len, _ = self._eval_last_token_logits(
-                    prompt_ids, num_passes
+            prompt_ids = self.encode_prompt(prompt_text, prepend_bos=prepend_bos)
+            root_lp, root_cache, cached_len, _ = self._prefill(prompt_ids, num_passes)
+
+            def select_children(lp: np.ndarray) -> tuple[float, list[dict[str, Any]]]:
+                top_id = int(np.argmax(lp).item())
+                stats = _extract_token_stats(
+                    lp, top_id, max_children, self.decode_single_token
                 )
-
-                def select_children(lp: mx.array) -> tuple[float, list[dict[str, Any]]]:
-                    top_id = int(mx.argmax(lp).item())
-                    stats = _extract_token_stats(lp, top_id, max_children, self.decode_single_token)
-                    chosen = []
-                    cum = 0.0
-                    for opt in stats["top_k"]:
-                        chosen.append(opt)
-                        cum += opt["prob"]
-                        if cum >= top_p and len(chosen) >= 1:
-                            break
-                    return stats["entropy"], chosen
-
-                def build_level(
-                    lp: mx.array, cache: list[Any], cur_depth: int, parent_cum: float
-                ) -> tuple[float, list[dict[str, Any]]]:
-                    nonlocal expansions
-                    ent, opts = select_children(lp)
-                    nodes = []
-                    for opt in opts:
-                        cum_p = parent_cum * opt["prob"]
-                        node = {
-                            "tokenId": opt["id"],
-                            "text": opt["text"],
-                            "prob": opt["prob"],
-                            "logprob": opt["logprob"],
-                            "cumProb": round(cum_p, 6),
-                            "entropy": None,
-                            "children": [],
-                        }
-                        if cur_depth < depth and expansions < max_expansions and cum_p >= 0.01:
-                            expansions += 1
-                            child_cache = clone_prompt_cache(cache)
-                            x = mx.array([[opt["id"]]], dtype=mx.int32)
-                            logits = self.model(x, cache=child_cache)[:, -1, :].squeeze(0)
-                            child_lp = logits - mx.logsumexp(logits)
-                            mx.eval(child_lp, [c.state for c in child_cache])
-                            child_ent, grandkids = build_level(
-                                child_lp, child_cache, cur_depth + 1, cum_p
-                            )
-                            node["entropy"] = child_ent
-                            node["children"] = grandkids
-                        nodes.append(node)
-                    return ent, nodes
-
-                root_ent, root_children = build_level(root_lp, root_cache, 1, 1.0)
-                return {
-                    "promptTokens": len(prompt_ids),
-                    "cachedTokens": cached_len,
-                    "elapsedMs": round((time.perf_counter() - t0) * 1000.0, 1),
-                    "numPasses": num_passes,
-                    "entropy": root_ent,
-                    "expansions": expansions,
-                    "children": root_children,
-                }
-            finally:
-                self._set_num_passes(prev_passes)
-                mx.clear_cache()
-
-    def generate_loop_race_stream(
-        self,
-        prompt_text: str,
-        params: SampleParams,
-        cancel_event: threading.Event,
-    ) -> Generator[dict[str, Any], None, None]:
-        """Stream 4 simultaneous continuations at 1x, 2x, 3x, and 4x loop passes."""
-        if self.status != "ready":
-            raise RuntimeError(f"Model not ready (status={self.status})")
-
-        pass_levels = [1, 2, 3, 4]
-        n = len(pass_levels)
-        max_tokens = max(1, min(512, int(params.max_tokens)))
-
-        with self._gpu_lock:
-            prev_passes = self.default_num_passes
-            try:
-                if params.seed is not None:
-                    mx.random.seed(int(params.seed))
-
-                prompt_ids = self.encode_prompt(prompt_text, prepend_bos=params.prepend_bos)
-                t_pre = time.perf_counter()
-                init_lps = []
-                caches = []
-                for p in pass_levels:
-                    self._set_num_passes(p)
-                    lp, c, _, _ = self._eval_last_token_logits(prompt_ids, p)
-                    init_lps.append(lp)
-                    caches.append(clone_prompt_cache(c))
-
-                yield {
-                    "type": "meta",
-                    "promptTokens": len(prompt_ids),
-                    "cachedTokens": 0,
-                    "prefillMs": round((time.perf_counter() - t_pre) * 1000.0, 1),
-                    "n": n,
-                    "passLevels": pass_levels,
-                }
-
-                eos_id = getattr(self.tokenizer, "eos_token_id", None)
-                branch_tokens: list[list[int]] = [[] for _ in range(n)]
-                branch_detoks = [self._new_stream_detokenizer() for _ in range(n)]
-                branch_done = [False] * n
-                current_ids = [0] * n
-                total_toks = 0
-                t_start = time.perf_counter()
-
-                for step in range(max_tokens):
-                    if cancel_event.is_set() or all(branch_done):
+                chosen = []
+                cum = 0.0
+                for opt in stats["top_k"]:
+                    chosen.append(opt)
+                    cum += opt["prob"]
+                    if cum >= top_p and len(chosen) >= 1:
                         break
+                return stats["entropy"], chosen
 
-                    step_items = []
-                    for b, p in enumerate(pass_levels):
-                        if branch_done[b]:
-                            continue
-                        if step == 0:
-                            raw_lp = init_lps[b]
-                        else:
-                            self._set_num_passes(p)
-                            x = mx.array([[current_ids[b]]], dtype=mx.int32)
-                            logits = self.model(x, cache=caches[b])[:, -1, :].squeeze(0)
-                            raw_lp = logits - mx.logsumexp(logits)
-                            mx.eval(raw_lp)
-
-                        tok_id = _sample_one(
-                            raw_lp,
-                            params.temperature,
-                            params.top_p,
-                            params.min_p,
-                            params.top_k,
+            def build_level(
+                lp: np.ndarray, cache: int, cur_depth: int, parent_cum: float
+            ) -> tuple[float, list[dict[str, Any]]]:
+                nonlocal expansions
+                ent, opts = select_children(lp)
+                nodes = []
+                for opt in opts:
+                    cum_p = parent_cum * opt["prob"]
+                    node = {
+                        "tokenId": opt["id"],
+                        "text": opt["text"],
+                        "prob": opt["prob"],
+                        "logprob": opt["logprob"],
+                        "cumProb": round(cum_p, 6),
+                        "entropy": None,
+                        "children": [],
+                    }
+                    if (
+                        cur_depth < depth
+                        and expansions < max_expansions
+                        and cum_p >= 0.01
+                    ):
+                        expansions += 1
+                        child_cache = cur_depth
+                        self.model.copy(cache, child_cache)
+                        child_lp = self.model.decode(
+                            num_passes, [child_cache], [opt["id"]]
+                        )[0]
+                        child_ent, grandkids = build_level(
+                            child_lp, child_cache, cur_depth + 1, cum_p
                         )
-                        stats = _extract_token_stats(
-                            raw_lp, tok_id, params.top_logprobs, self.decode_single_token
-                        )
-                        branch_detoks[b].add_token(tok_id)
-                        seg = branch_detoks[b].last_segment
-                        branch_tokens[b].append(tok_id)
-                        current_ids[b] = tok_id
-                        total_toks += 1
+                        node["entropy"] = child_ent
+                        node["children"] = grandkids
+                    nodes.append(node)
+                return ent, nodes
 
-                        finish_reason = None
-                        if eos_id is not None and tok_id == eos_id:
-                            branch_done[b] = True
-                            finish_reason = "eos"
-                        elif step == max_tokens - 1:
-                            branch_done[b] = True
-                            finish_reason = "length"
-
-                        step_items.append(
-                            {
-                                "branchIndex": b,
-                                "numPasses": p,
-                                "tokenId": tok_id,
-                                "text": seg,
-                                "tokenStr": self.decode_single_token(tok_id),
-                                "logprob": stats["logprob"],
-                                "prob": stats["prob"],
-                                "entropy": stats["entropy"],
-                                "topK": stats["top_k"],
-                                "finished": branch_done[b],
-                                "finishReason": finish_reason,
-                            }
-                        )
-
-                    if step_items:
-                        yield {"type": "step", "step": step, "items": step_items}
-
-                elapsed = max(1e-6, time.perf_counter() - t_start)
-                yield {
-                    "type": "done",
-                    "totalTokens": total_toks,
-                    "tokensPerSec": round(total_toks / elapsed, 1),
-                    "elapsedSec": round(elapsed, 2),
-                    "batched": False,
-                    "cancelled": cancel_event.is_set(),
-                }
-            finally:
-                self._set_num_passes(prev_passes)
-                mx.clear_cache()
+            root_ent, root_children = build_level(root_lp, root_cache, 1, 1.0)
+            return {
+                "promptTokens": len(prompt_ids),
+                "cachedTokens": cached_len,
+                "elapsedMs": round((time.perf_counter() - t0) * 1000.0, 1),
+                "numPasses": num_passes,
+                "entropy": root_ent,
+                "expansions": expansions,
+                "children": root_children,
+            }
