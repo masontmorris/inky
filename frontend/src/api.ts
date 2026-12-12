@@ -10,21 +10,44 @@ import type {
   TreeSummary,
 } from "./types";
 
-const BASE = "";
+let pairingKey = "";
+
+function send(path: string, key: string, options: RequestInit = {}) {
+  const headers = new Headers(options.headers);
+  if (key) headers.set("Authorization", "Bearer " + key);
+  return fetch(path, { ...options, headers, cache: "no-store", redirect: "error" });
+}
+
+export async function connect(key: string) {
+  const response = await send("/api/status", key, { signal: AbortSignal.timeout(10000) });
+  if (response.status === 401) return false;
+  if (!response.ok) throw new Error("Server unavailable");
+  pairingKey = key;
+  return true;
+}
+
+async function apiFetch(path: string, options?: RequestInit) {
+  const response = await send(path, pairingKey, options);
+  if (response.status === 401) {
+    pairingKey = "";
+    window.dispatchEvent(new Event("inky-locked"));
+  }
+  return response;
+}
 
 export async function fetchStatus(): Promise<ModelStatus> {
-  const res = await fetch(`${BASE}/api/status`);
+  const res = await apiFetch(`/api/status`);
   if (!res.ok) throw new Error(`Status error: ${res.status}`);
   return res.json();
 }
 
 export async function triggerModelLoad(): Promise<ModelStatus> {
-  const res = await fetch(`${BASE}/api/model/load`, { method: "POST" });
+  const res = await apiFetch(`/api/model/load`, { method: "POST" });
   return res.json();
 }
 
 export async function clearPrefixCache(): Promise<ModelStatus> {
-  const res = await fetch(`${BASE}/api/cache/clear`, { method: "POST" });
+  const res = await apiFetch(`/api/cache/clear`, { method: "POST" });
   return res.json();
 }
 
@@ -32,7 +55,7 @@ export async function listTrees(): Promise<{
   trees: TreeSummary[];
   initialTreeId?: string;
 }> {
-  const res = await fetch(`${BASE}/api/trees`);
+  const res = await apiFetch(`/api/trees`);
   if (!res.ok) throw new Error(`Failed to list trees: ${res.status}`);
   return res.json();
 }
@@ -41,7 +64,7 @@ export async function createTree(
   title: string,
   rootText: string
 ): Promise<LoomTree> {
-  const res = await fetch(`${BASE}/api/trees`, {
+  const res = await apiFetch(`/api/trees`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ title, rootText }),
@@ -51,13 +74,13 @@ export async function createTree(
 }
 
 export async function getTree(treeId: string): Promise<LoomTree> {
-  const res = await fetch(`${BASE}/api/trees/${encodeURIComponent(treeId)}`);
+  const res = await apiFetch(`/api/trees/${encodeURIComponent(treeId)}`);
   if (!res.ok) throw new Error(`Failed to fetch tree: ${res.status}`);
   return res.json();
 }
 
 export async function saveTree(tree: LoomTree): Promise<LoomTree> {
-  const res = await fetch(`${BASE}/api/trees/${encodeURIComponent(tree.id)}`, {
+  const res = await apiFetch(`/api/trees/${encodeURIComponent(tree.id)}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(tree),
@@ -67,7 +90,7 @@ export async function saveTree(tree: LoomTree): Promise<LoomTree> {
 }
 
 export async function deleteTree(treeId: string): Promise<void> {
-  const res = await fetch(`${BASE}/api/trees/${encodeURIComponent(treeId)}`, {
+  const res = await apiFetch(`/api/trees/${encodeURIComponent(treeId)}`, {
     method: "DELETE",
   });
   if (!res.ok) throw new Error(`Failed to delete tree: ${res.status}`);
@@ -80,7 +103,7 @@ export async function probeNextTokens(params: {
   numPasses?: number;
   prependBos?: boolean;
 }): Promise<ProbeResponse> {
-  const res = await fetch(`${BASE}/api/probe`, {
+  const res = await apiFetch(`/api/probe`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -107,7 +130,7 @@ export async function fetchHorizon(params: {
   prependBos?: boolean;
   signal?: AbortSignal;
 }): Promise<HorizonResponse> {
-  const res = await fetch(`${BASE}/api/horizon`, {
+  const res = await apiFetch(`/api/horizon`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -132,7 +155,7 @@ export async function fetchLoopDiff(params: {
   tokenIds: number[];
   prependBos?: boolean;
 }): Promise<LoopDiffResponse> {
-  const res = await fetch(`${BASE}/api/loop-diff`, {
+  const res = await apiFetch(`/api/loop-diff`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -156,7 +179,7 @@ export async function fetchCone(params: {
   numPasses?: number;
   prependBos?: boolean;
 }): Promise<ConeResponse> {
-  const res = await fetch(`${BASE}/api/cone`, {
+  const res = await apiFetch(`/api/cone`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -225,7 +248,7 @@ export async function streamGenerate(
     forcedFirstTokenId: options?.forcedFirstTokenId ?? null,
   };
 
-  const res = await fetch(`${BASE}/api/generate`, {
+  const res = await apiFetch(`/api/generate`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),

@@ -4258,3 +4258,34 @@ button {
 [data-theme="braun"] .steer-box input[type="range"] {
   accent-color: var(--accent);
 }
+
+.pair-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  display: grid;
+  place-items: center;
+  background: var(--bg);
+  color: var(--text);
+}
+.pair-panel {
+  display: grid;
+  gap: 16px;
+  width: min(384px, 90vw);
+  padding: 30px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--bg-elev);
+}
+.pair-panel h1, .pair-panel p { margin: 0; }
+.pair-panel p, .pair-panel label { color: var(--text-muted); line-height: 1.5; }
+.pair-panel input, .pair-panel button {
+  font-size: 16px;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+}
+.pair-panel button { background: var(--text); color: var(--bg); cursor: pointer; font-weight: 600; }
+.pair-panel [role="alert"] { color: var(--accent); }

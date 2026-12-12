@@ -16,12 +16,18 @@ $RootDir = $PSScriptRoot
 $Port = if ($env:PORT) { $env:PORT } else { '8765' }
 $BindHost = if ($env:HOST) { $env:HOST } else { '127.0.0.1' }
 $CheckOnly = $false
+$Mode = 'local'
+$previousMode = $env:INKY_REMOTE_MODE
+$previousKey = $env:INKY_PAIR_KEY
 
 foreach ($arg in $Rest) {
     switch -Regex ($arg) {
-        '^(--|-)(network|lan)$' { $BindHost = '0.0.0.0' }
+        '^(--|-)(network|lan|server|tailscale)$' {
+            if ($Mode -ne 'local') { Fail 'Choose one of --network, --tailscale or --server.' }
+            $Mode = $Matches[2].ToLowerInvariant()
+        }
         '^(--|-)check$' { $CheckOnly = $true }
-        default { Fail "Unknown argument '$arg'. Supported: --network (alias --lan), --check." }
+        default { Fail "Unknown argument '$arg'. Supported: --network, --server, --tailscale, --check." }
     }
 }
 
@@ -29,12 +35,25 @@ if ($Port -notmatch '^\d+$' -or [int]$Port -lt 1 -or [int]$Port -gt 65535) {
     Fail "PORT must be an integer from 1 to 65535, got '$Port'."
 }
 
+if ($Mode -in 'server','tailscale') {
+    $ts = Get-Command tailscale.exe -ErrorAction SilentlyContinue
+    if (!$ts) { Fail 'Install Tailscale and connect to your tailnet first.' }
+    $state = & $ts.Source status --json | ConvertFrom-Json
+    if ($LASTEXITCODE -or $state.BackendState -ne 'Running' -or !$state.Self.Online) {
+        Fail 'Tailscale is offline. Connect before starting Inky.'
+    }
+    $BindHost = $state.Self.TailscaleIPs | Where-Object { $_ -match '^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+$' } | Select-Object -First 1
+    if (!$BindHost) { Fail 'No Tailscale IPv4 address found.' }
+} elseif ($Mode -in 'network','lan') {
+    $BindHost = '0.0.0.0'
+}
+
 $Python = Join-Path $RootDir '.venv\Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
     Fail "Missing $Python. Run: uv venv .venv; uv pip install --python .venv\Scripts\python.exe -r backend\requirements.txt"
 }
 
-if (-not (Test-Path -LiteralPath (Join-Path $RootDir 'frontend\dist\index.html') -PathType Leaf)) {
+if ($Mode -ne 'server' -and -not (Test-Path -LiteralPath (Join-Path $RootDir 'frontend\dist\index.html') -PathType Leaf)) {
     Write-Warning "frontend\dist is missing, so only /api will be served. Run: cd frontend; npm ci; npm run build"
 }
 
@@ -64,6 +83,9 @@ else {
     $env:INKY_MODEL = $local
 }
 
+if ($Mode -eq 'server') {
+    Write-Host "On the client run: node client.mjs ${BindHost}:${Port}"
+}
 Write-Host "Starting Inky on http://${BindHost}:${Port} ..."
 Write-Host "  Engine: $($env:INKY_DLL)"
 if ($env:INKY_MODEL) { Write-Host "  Model:  $($env:INKY_MODEL)" }
@@ -88,11 +110,25 @@ if ($CheckOnly) {
     exit 0
 }
 
+if ($Mode -in 'server','tailscale') {
+    $serverArgs += '--no-proxy-headers'
+    if (!$env:INKY_PAIR_KEY) {
+        $env:INKY_PAIR_KEY = & $Python -c 'import secrets; print(secrets.token_urlsafe(18))'
+        if ($LASTEXITCODE -or !$env:INKY_PAIR_KEY) { Fail 'Failed to create pairing key.' }
+    }
+    if ($env:INKY_PAIR_KEY -notmatch '^[a-zA-Z0-9_-]{20,128}$') {
+        Fail 'INKY_PAIR_KEY must be 20-128 letters, digits, hyphens or underscores.'
+    }
+    Write-Host "Private pairing key: $env:INKY_PAIR_KEY"
+}
 Push-Location (Join-Path $RootDir 'backend')
 try {
+    $env:INKY_REMOTE_MODE = $Mode
     & $Python @serverArgs
     exit $LASTEXITCODE
 }
 finally {
+    $env:INKY_REMOTE_MODE = $previousMode
+    $env:INKY_PAIR_KEY = $previousKey
     Pop-Location
 }

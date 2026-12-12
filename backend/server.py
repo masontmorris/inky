@@ -6,6 +6,8 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import re
+import secrets
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -13,7 +15,8 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from starlette.datastructures import Headers
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -44,15 +47,43 @@ def _safe_load_model() -> None:
         print(f"[inky] Failed to load model: {exc}", flush=True)
 
 
-app = FastAPI(title="Inky", lifespan=lifespan)
+mode = os.getenv("INKY_REMOTE_MODE", "local")
+remote = mode in {"server", "tailscale"}
+app = FastAPI(title="Inky", lifespan=lifespan, openapi_url=None if remote else "/openapi.json")
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+class Pairing:
+    """Authenticate before consuming request bodies, preserving SSE disconnects."""
+
+    def __init__(self, app, key):
+        self.app = app
+        self.expected = ("Bearer " + key).encode()
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"].startswith("/api/"):
+            supplied = Headers(scope=scope).get("authorization", "").encode("latin-1")
+            if not secrets.compare_digest(self.expected, supplied):
+                response = JSONResponse(
+                    {"detail": "Pairing required"}, status_code=401,
+                    headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"},
+                )
+                return await response(scope, receive, send)
+        await self.app(scope, receive, send)
+
+
+if remote:
+    key = os.getenv("INKY_PAIR_KEY", "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{20,128}", key):
+        raise RuntimeError("Remote mode requires a valid INKY_PAIR_KEY")
+    app.add_middleware(Pairing, key=key)
+else:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 
 class GenerateRequest(BaseModel):
@@ -343,7 +374,7 @@ async def api_delete_tree(tree_id: str) -> dict[str, Any]:
 # --- Serve built frontend if present ---
 
 FRONTEND_DIST = Path(__file__).parent.parent / "frontend" / "dist"
-if FRONTEND_DIST.exists():
+if mode != "server" and FRONTEND_DIST.exists():
     app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST / "assets")), name="assets")
 
     @app.get("/{full_path:path}")
